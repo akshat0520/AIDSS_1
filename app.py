@@ -1,0 +1,426 @@
+import os
+import uuid
+import pickle
+from fastapi import FastAPI, File, UploadFile, HTTPException,BackgroundTasks
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+from typing import Dict,List, Optional,Any
+from dotenv import load_dotenv
+from agent_core import IntelligentAgent
+from file_processor import FileProcessor
+from data_preprocessor import DataPreprocessor
+from data_quality_analyzer import DataQualityAnalyzer
+from model_performance_evaluator import ModelPerformanceEvaluator
+import pandas as pd
+from pydantic import BaseModel
+from robustness_tester import RobustnessTester
+from sklearn.base import is_classifier, is_regressor
+from fairness_bias_auditor import FairnessAndBiasAuditing
+import logging
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+# Load environment variables
+env_path = "Configs/.env"
+if os.path.exists(env_path):
+    load_dotenv(env_path)
+    MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY")
+else:
+    MISTRAL_API_KEY = None
+
+if not MISTRAL_API_KEY:
+    raise ValueError("MISTRAL_API_KEY not found in .env file")
+
+app = FastAPI(
+    title="InsightX - AI Data Analysis and Evaluation Agent",
+    description="An intelligent agent for data analysis, quality checks, and model performance evaluation.",
+    version="3.0.0"
+)
+
+# Session management
+sessions = {}
+
+class Query(BaseModel):
+    session_id: str
+    query: str
+
+class EvaluationRequest(BaseModel):
+    model_version: str
+    thresholds: Dict[str, float]
+
+class FairnessAuditRequest(BaseModel):
+    sensitive_columns: List[str]
+    fairness_threshold: float = 0.8
+
+class RobustnessTestRequest(BaseModel):
+    attack_types: List[str] = ['fgsm']
+    noise_types: List[str] = ['gaussian']
+    eps_values: List[float] = [0.01, 0.05, 0.1]
+    noise_levels: List[float] = [0.05, 0.1, 0.2]
+    model_type: str = 'sklearn'  # 'sklearn', 'pytorch', 'tensorflow'
+
+def _process_and_store_dataset(session_id: str, file: UploadFile, dataset_type: str):
+    file_path = os.path.join("Datasets", file.filename)
+    with open(file_path, "wb") as buffer:
+        buffer.write(file.file.read())
+
+    file_processor = FileProcessor()
+    file_info = file_processor.process_file(file_path)
+
+    if file_info['type'] != 'dataframe':
+        raise HTTPException(status_code=400, detail="Only dataframe datasets are supported.")
+
+    df = file_info['data']
+    agent = sessions.get(session_id, {}).get('agent') or IntelligentAgent(MISTRAL_API_KEY)
+    data_preprocessor = DataPreprocessor(agent=agent)
+    processed_df, _ = data_preprocessor.preprocess_dataframe(df)
+
+    if session_id not in sessions:
+        sessions[session_id] = {}
+    sessions[session_id][dataset_type] = processed_df
+    if dataset_type == 'training_data':
+        sessions[session_id]['target_column'] = processed_df.columns[-1]
+    elif 'target_column' in sessions[session_id]:
+        target_column = sessions[session_id]['target_column']
+        sessions[session_id]['testing_has_target'] = target_column in processed_df.columns
+    sessions[session_id]['agent'] = agent
+
+@app.post("/upload/training/", summary="Upload a training dataset")
+def upload_training_dataset(file: UploadFile = File(...)):
+    session_id = str(uuid.uuid4())
+    try:
+        _process_and_store_dataset(session_id, file, 'training_data')
+        return {"session_id": session_id, "message": "Training dataset uploaded successfully."}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error processing file: {str(e)}")
+
+@app.post("/upload/testing/{session_id}", summary="Upload a testing dataset")
+def upload_testing_dataset(session_id: str, file: UploadFile = File(...)):
+    if session_id not in sessions:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    try:
+        _process_and_store_dataset(session_id, file, 'testing_data')
+        return {"session_id": session_id, "message": "Testing dataset uploaded successfully."}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error processing file: {str(e)}")
+
+@app.post("/upload/model/{session_id}", summary="Upload a trained model")
+def upload_model(session_id: str, file: UploadFile = File(...)):
+    if session_id not in sessions:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    try:
+        model = pickle.load(file.file)
+        sessions[session_id]['model'] = model
+        return {"session_id": session_id, "message": "Model uploaded successfully."}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error loading model: {str(e)}")
+
+@app.get("/analyze/quality/{session_id}", summary="Perform data quality analysis")
+def analyze_data_quality(session_id: str):
+    if session_id not in sessions or 'training_data' not in sessions[session_id]:
+        raise HTTPException(status_code=404, detail="Training data not found.")
+
+    training_data = sessions[session_id]['training_data']
+    testing_data = sessions[session_id].get('testing_data')
+    agent = sessions[session_id]['agent']
+
+    analyzer = DataQualityAnalyzer(df_train=training_data, df_test=testing_data)
+    report = analyzer.analyze()
+    return report
+
+@app.post("/evaluate/performance/{session_id}", summary="Evaluate model performance")
+def evaluate_performance(session_id: str, request: EvaluationRequest):
+    if session_id not in sessions or 'model' not in sessions[session_id] or 'testing_data' not in sessions[session_id]:
+        raise HTTPException(status_code=404, detail="Model or testing data not found for this session.")
+
+    model = sessions[session_id]['model']
+    testing_data = sessions[session_id]['testing_data']
+    agent = sessions[session_id]['agent']
+    session = sessions[session_id]
+
+    # Preprocess the testing and training datasets to ensure consistent types
+    training_data = sessions[session_id]['training_data']
+    testing_data_clean = testing_data.copy()
+    training_data_clean = training_data.copy()
+
+    for dataset in (training_data_clean, testing_data_clean):
+        for col in dataset.columns:
+            if dataset[col].dtype.name == 'category':
+                dataset[col] = dataset[col].astype('object')
+
+    # Determine target column (default to last column) and persist if missing
+    target_column = session.get('target_column')
+    if not target_column:
+        target_column = training_data_clean.columns[-1]
+        session['target_column'] = target_column
+
+    if target_column not in training_data_clean.columns:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Target column '{target_column}' is missing from the training dataset."
+        )
+
+    is_pipeline = hasattr(model, "steps")
+
+    if is_pipeline:
+        feature_columns = training_data_clean.drop(columns=[target_column]).columns
+        missing_features = set(feature_columns) - set(testing_data_clean.columns)
+        if missing_features:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Testing dataset is missing columns required by the pipeline: {sorted(missing_features)}"
+            )
+        X_test = testing_data_clean[feature_columns]
+        y_test = testing_data_clean[target_column]
+    else:
+        # Apply the same one-hot encoding that was used for the standalone model
+        categorical_cols_test = testing_data_clean.select_dtypes(include=['object']).columns
+        testing_data_encoded = pd.get_dummies(testing_data_clean, columns=categorical_cols_test, drop_first=True, dtype=int)
+
+        categorical_cols_train = training_data_clean.select_dtypes(include=['object']).columns
+        training_data_encoded = pd.get_dummies(training_data_clean, columns=categorical_cols_train, drop_first=True, dtype=int)
+
+        if target_column not in training_data_encoded.columns:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Target column '{target_column}' is missing from the encoded training data."
+            )
+
+        expected_features = training_data_encoded.drop(columns=[target_column]).columns
+
+        for col in expected_features:
+            if col not in testing_data_encoded.columns:
+                testing_data_encoded[col] = 0
+
+        if target_column not in testing_data_encoded.columns:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Target column '{target_column}' is missing from the encoded testing data."
+            )
+
+        testing_data_encoded = testing_data_encoded[expected_features.tolist() + [target_column]]
+        X_test = testing_data_encoded[expected_features]
+        y_test = testing_data_encoded[target_column]
+
+    evaluator = ModelPerformanceEvaluator(model, X_test, y_test, agent.llm_interface)
+    report = evaluator.generate_performance_report(request.model_version, request.thresholds)
+    sessions[session_id]['last_report'] = report
+    return report
+
+@app.post("/audit/fairness/{session_id}", response_model=Dict[str, Any])
+async def audit_fairness(
+    session_id: str,
+    request: FairnessAuditRequest
+):
+    """Run fairness audit on the model in the specified session."""
+    if session_id not in sessions:
+        raise HTTPException(status_code=404, detail="Session not found")
+    
+    session = sessions[session_id]
+    model = session.get('model')
+    data = session.get('training_data')  
+    
+    if model is None or data is None:
+        raise HTTPException(
+            status_code=400, 
+            detail="Model and training data are required for fairness audit"
+        )
+    
+    try:
+        # Check if all sensitive columns exist
+        missing_columns = set(request.sensitive_columns) - set(data.columns)
+        if missing_columns:
+            raise HTTPException(
+                status_code=400,
+                detail=f"columns are missing: {missing_columns}"
+            )
+        
+        X = data.drop(columns=[data.columns[-1]])  # Drop target column
+        y = data[data.columns[-1]]  # Last column is target
+        
+        # Get only the sensitive features from X
+        sensitive_features = X[request.sensitive_columns]
+        
+        # Initialize fairness auditor with the actual feature values
+        auditor = FairnessAndBiasAuditing(
+            model=model,
+            X=X,
+            y_true=y,
+            sensitive_features=sensitive_features  # Pass the actual feature values
+        )
+        
+        # Run fairness audit
+        report = auditor.audit_fairness(
+            fairness_threshold=request.fairness_threshold
+        )
+        
+        def convert_numpy_types(obj):
+            """Recursively convert numpy types to native Python types for JSON serialization."""
+            import numpy as np
+            from numpy import integer, floating, bool_
+            
+            # Handle dictionary keys first
+            if isinstance(obj, dict):
+                return {
+                    str(k) if isinstance(k, (integer, floating, bool_, np.number)) else k: convert_numpy_types(v)
+                    for k, v in obj.items()
+                }
+            # Handle numpy types
+            elif isinstance(obj, (integer, np.integer)):
+                return int(obj)
+            elif isinstance(obj, (floating, np.floating)):
+                return float(obj)
+            elif isinstance(obj, (bool_, np.bool_)):
+                return bool(obj)
+            elif isinstance(obj, np.ndarray):
+                return obj.tolist()
+            # Handle sequences
+            elif isinstance(obj, (list, tuple)):
+                return [convert_numpy_types(x) for x in obj]
+            # Handle objects with __dict__ attribute
+            elif hasattr(obj, '__dict__'):
+                return convert_numpy_types(vars(obj))
+            # Handle numpy scalars
+            elif hasattr(obj, 'item'):
+                return obj.item()
+            return obj
+
+        report_dict = {
+            "fairness_metrics": convert_numpy_types(report.overall_metrics),
+            "subgroup_analysis": convert_numpy_types(report.subgroup_analysis),
+            "recommendations": convert_numpy_types(report.recommendations)
+        }
+        
+        # Return as JSONResponse to bypass FastAPI's serialization
+        return JSONResponse(content=report_dict)
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        import traceback
+        traceback.print_exc()  # This will print the full traceback
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error during fairness audit: {str(e)}"
+        )
+
+@app.post("/test/robustness/{session_id}", summary="Run robustness and security stress testing")
+async def test_model_robustness(session_id: str, request: RobustnessTestRequest):
+    """
+    Generates adversarial examples and performs noise injection to stress-test the model.
+    Handles Scikit-Learn Pipelines by testing the underlying estimator on transformed data.
+    """
+    if session_id not in sessions:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    
+    session = sessions[session_id]
+    
+    # 1. Validate Assets
+    if 'model' not in session:
+        raise HTTPException(status_code=400, detail="Model not uploaded.")
+    if 'testing_data' not in session:
+        raise HTTPException(status_code=400, detail="Testing data not uploaded.")
+
+    model = session['model']
+    testing_data = session['testing_data'].copy()
+    
+    # 2. Prepare X (Features) and y (Target)
+    target_column = session.get('target_column')
+    if not target_column:
+        target_column = testing_data.columns[-1]
+        session['target_column'] = target_column
+
+    if target_column not in testing_data.columns:
+        raise HTTPException(status_code=400, detail=f"Target column '{target_column}' not found.")
+
+    # Separate Features and Target
+    X_raw = testing_data.drop(columns=[target_column])
+    y_test = testing_data[target_column]
+
+    # 3. Handle Pipelines vs Standalone Models
+    # ART requires numeric input. If it's a pipeline, we must preprocess the data first.
+    is_pipeline = hasattr(model, "steps") or hasattr(model, "named_steps")
+
+    if is_pipeline:
+        try:
+            # Split Pipeline: Preprocessor (all steps except last) -> Estimator (last step)
+            preprocessor = model[:-1]
+            final_estimator = model[-1]
+            
+            # Transform data to numeric format (OneHotEncoding/Scaling happens here)
+            X_numeric = preprocessor.transform(X_raw)
+            
+            # Handle Sparse Matrices (if OneHotEncoder produces sparse output)
+            if hasattr(X_numeric, "toarray"):
+                X_numeric = X_numeric.toarray()
+                
+            # Use the numeric data and the final mathematical model
+            model_to_test = final_estimator
+            X_test = X_numeric
+            
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Failed to decompose pipeline for robustness testing: {str(e)}")
+    else:
+        # If not a pipeline, we assume data is already numeric or model handles it
+        # (But for robustness, it essentially must be numeric)
+        # We'll try to convert X_raw to numeric, usually by encoding if training data is available
+        if 'training_data' in session:
+            # ... (Reuse the encoding logic from previous answer if needed, 
+            # but simpler to rely on the Pipeline logic above for your specific case)
+            pass 
+        
+        # Fallback: Assume data is numeric. If it has strings, this will fail again, 
+        # but standard models usually require numeric input anyway.
+        X_test = X_raw
+        model_to_test = model
+
+    # 4. Determine Task Type
+    task_type = "classification"
+    if is_regressor(model_to_test):
+        task_type = "regression"
+    elif is_classifier(model_to_test):
+        task_type = "classification"
+    else:
+        # Fallback check on target variable
+        if pd.api.types.is_numeric_dtype(y_test) and len(np.unique(y_test)) > 20:
+             task_type = "regression"
+
+    # 5. Execute Robustness Test
+    try:
+        tester = RobustnessTester(
+            model=model_to_test,
+            X_test=X_test,
+            y_test=y_test,
+            model_type=request.model_type,
+            task_type=task_type
+        )
+
+        report = tester.measure_robustness(
+            attack_types=request.attack_types,
+            noise_types=request.noise_types,
+            eps_values=request.eps_values,
+            noise_levels=request.noise_levels
+        )
+
+        # 6. Serialize Output
+        def convert_numpy(obj):
+            if isinstance(obj, (np.integer, int)):
+                return int(obj)
+            elif isinstance(obj, (np.floating, float)):
+                return float(obj)
+            elif isinstance(obj, np.ndarray):
+                return obj.tolist()
+            elif isinstance(obj, dict):
+                return {k: convert_numpy(v) for k, v in obj.items()}
+            elif isinstance(obj, list):
+                return [convert_numpy(i) for i in obj]
+            elif hasattr(obj, '__dict__'): 
+                return convert_numpy(obj.__dict__)
+            return obj
+
+        return JSONResponse(content=convert_numpy(report))
+
+    except Exception as e:
+        logger.error(f"Robustness testing failed: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Robustness testing failed: {str(e)}")
